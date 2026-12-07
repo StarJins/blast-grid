@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>BLAST GRID</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; }
@@ -12,7 +12,9 @@
   /* 모바일 터치 컨트롤 (터치 기기에서만 표시) */
   #pad { display: none; width: 100%; max-width: 520px; box-sizing: border-box; padding: 10px 16px 16px;
     justify-content: space-between; align-items: center; touch-action: none; }
-  body.touch #pad { display: flex; }
+  body.touch #pad { display: flex; flex: 1; }
+  body.touch { justify-content: flex-start; padding-top: env(safe-area-inset-top); height: 100dvh; box-sizing: border-box; }
+  body.touch #pad { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .dpad { display: grid; grid-template-columns: repeat(3, 58px); grid-template-rows: repeat(3, 58px); gap: 4px; }
   .btn { background: #1c1c3c; border: 3px solid #3c3c7c; color: #fcfcfc; border-radius: 6px;
     font: bold 20px monospace; display: flex; align-items: center; justify-content: center;
@@ -856,9 +858,14 @@ function boot() {
   ctx.imageSmoothingEnabled = false;
   const isTouch = () => document.body.classList.contains('touch');
   const resize = () => {
-    const availH = innerHeight - (isTouch() ? 210 : 0);
-    let sc = Math.min(innerWidth / VIEW_W, availH / VIEW_H);
-    sc = sc >= 1 ? Math.min(5, Math.floor(sc)) : Math.max(0.5, sc);   // 작은 폰은 비정수 축소 허용
+    let sc;
+    if (isTouch()) {
+      // 모바일: 가로 폭을 꽉 채우고, 아래 키패드(약 190px) 자리만 남김
+      sc = Math.min(innerWidth / VIEW_W, (innerHeight - 190) / VIEW_H);
+    } else {
+      sc = Math.min(innerWidth / VIEW_W, innerHeight / VIEW_H);
+      sc = sc >= 1 ? Math.min(5, Math.floor(sc)) : Math.max(0.5, sc);
+    }
     cv.style.width = VIEW_W * sc + 'px'; cv.style.height = VIEW_H * sc + 'px';
   };
   if (matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window) document.body.classList.add('touch');
