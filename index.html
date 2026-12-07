@@ -1,0 +1,1183 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BLAST GRID</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; overflow: hidden; }
+  canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; touch-action: none; }
+  /* 모바일 터치 컨트롤 (터치 기기에서만 표시) */
+  #pad { display: none; width: 100%; max-width: 520px; box-sizing: border-box; padding: 10px 16px 16px;
+    justify-content: space-between; align-items: center; touch-action: none; }
+  body.touch #pad { display: flex; }
+  .dpad { display: grid; grid-template-columns: repeat(3, 58px); grid-template-rows: repeat(3, 58px); gap: 4px; }
+  .btn { background: #1c1c3c; border: 3px solid #3c3c7c; color: #fcfcfc; border-radius: 6px;
+    font: bold 20px monospace; display: flex; align-items: center; justify-content: center;
+    touch-action: none; -webkit-tap-highlight-color: transparent; }
+  .btn.on { background: #3c5cdc; border-color: #3cbcfc; }
+  .dpad .u { grid-area: 1 / 2; } .dpad .l { grid-area: 2 / 1; } .dpad .r { grid-area: 2 / 3; } .dpad .d { grid-area: 3 / 2; }
+  .side { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .bombbtn { width: 92px; height: 92px; border-radius: 50%; background: #a81000; border-color: #f83800; font-size: 16px; }
+  .bombbtn.on { background: #f83800; }
+  .small { width: 92px; height: 36px; font-size: 13px; }
+  #test { color: #3cbcfc; font: 13px/1.5 monospace; white-space: pre; padding: 16px; }
+</style>
+</head>
+<body>
+<canvas id="screen" width="208" height="200"></canvas>
+<div id="pad">
+  <div class="dpad">
+    <div class="btn u" data-dir="up">▲</div><div class="btn l" data-dir="left">◀</div>
+    <div class="btn r" data-dir="right">▶</div><div class="btn d" data-dir="down">▼</div>
+  </div>
+  <div class="side">
+    <div class="btn small" id="bStart">START/II</div>
+    <div class="btn bombbtn" id="bBomb">BOMB</div>
+  </div>
+</div>
+<script id="game">
+'use strict';
+/* =====================================================================
+ * BLAST GRID — original grid bomb-action PoC
+ * 구조: CONFIG / DATA(스테이지·폰트·스프라이트) / LOGIC(Game, DOM 없음)
+ *       / RENDER / BOOT / TESTS(runTests, ?test=1 또는 node tests/run_tests.js)
+ * ===================================================================== */
+
+/* ----------------------------- CONFIG ----------------------------- */
+const T = 16, COLS = 13, ROWS = 11, HUD_H = 24;
+const VIEW_W = COLS * T, VIEW_H = ROWS * T + HUD_H;
+const FLOOR = 0, PILLAR = 1, BLOCK = 2;
+const CFG = {
+  playerSpeed: 1.25, globSpeed: 0.5, sparkySpeed: 0.8,
+  fuse: 150, flameLife: 30,
+  startFire: 2, startBombs: 1, maxFire: 6, maxBombs: 5,
+  dropBlock: 0.2, dropEnemy: 0.3,
+  time: 180, lives: 3, corner: 0.4,
+  bossHp: 6, bossInvuln: 60, bossAim: 36, bossCharge: 2.5,
+  bossPatrol: [0.4, 0.7], bossCooldown: [300, 180], bossStun: [120, 90],
+  score: { block: 10, enemy: 100, item: 50, bossHit: 200, boss: 2000, timeBonus: 10 },
+};
+const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+const DIR_LIST = ['up', 'down', 'left', 'right'];
+
+/* ----------------------------- DATA: STAGES (더미 고정 배치) -----------------------------
+ * '#' 기둥(파괴 불가)  'b' 블록(파괴 가능)  'E' 출구가 숨은 블록  '.' 바닥
+ * 'P' 플레이어  'g' 글롭  's' 스파키  'B' 보스(2x2 좌상단)                       */
+const STAGES = [
+  { name: 'STAGE 1', sub: 'DEFEAT ALL MONSTERS', seed: 1207, map: [
+    '#############',
+    '#P..bbb.bbb.#',
+    '#.#b#b#.#b#b#',
+    '#.bb.bgb.b.s#',
+    '#b#.#b#b#.#.#',
+    '#bb.b.b.bbb.#',
+    '#.#b#.#E#b#b#',
+    '#g.b.bb.b.bb#',
+    '#b#.#b#b#.#.#',
+    '#.bb.s.bbg.b#',
+    '#############',
+  ] },
+  { name: 'STAGE 2', sub: 'BOSS - IRON CRAB', seed: 2026, map: [
+    '#############',
+    '#P.bb...bb..#',
+    '#...........#',
+    '#b..#...#..b#',
+    '#.....B.....#',
+    '#b.........b#',
+    '#...........#',
+    '#b..#...#..b#',
+    '#...........#',
+    '#..bb...bb..#',
+    '#############',
+  ] },
+];
+
+/* ----------------------------- LOGIC: helpers ----------------------------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function parseStage(def) {
+  const grid = [], enemies = [];
+  let player = null, exit = null, boss = null;
+  def.map.forEach((row, y) => {
+    const r = [];
+    for (let x = 0; x < COLS; x++) {
+      const c = row[x];
+      let t = FLOOR;
+      if (c === '#') t = PILLAR;
+      else if (c === 'b') t = BLOCK;
+      else if (c === 'E') { t = BLOCK; exit = { x, y }; }
+      else if (c === 'P') player = { x, y };
+      else if (c === 'g' || c === 's') enemies.push({ type: c === 'g' ? 'glob' : 'sparky', x, y });
+      else if (c === 'B') boss = { x, y };
+      r.push(t);
+    }
+    grid.push(r);
+  });
+  return { grid, enemies, player, exit, boss };
+}
+
+/** 순수 함수: 폭탄 (bx,by)에서 range 만큼 십자 화염 계산.
+ *  기둥에서 멈춤, 블록은 첫 칸만 파괴 대상으로 기록 후 멈춤, 다른 폭탄 칸은 포함 후 멈춤. */
+function computeFlame(grid, bx, by, range, isBomb) {
+  const cells = [{ x: bx, y: by, k: 'c', dx: 0, dy: 0 }], blocks = [];
+  for (const d of DIR_LIST) {
+    const [dx, dy] = DIRS[d];
+    let last = null;
+    for (let i = 1; i <= range; i++) {
+      const x = bx + dx * i, y = by + dy * i;
+      const t = grid[y][x];
+      if (t === PILLAR) break;
+      if (t === BLOCK) { blocks.push({ x, y }); break; }
+      last = { x, y, k: 'm', dx, dy };
+      cells.push(last);
+      if (isBomb && isBomb(x, y)) break;
+    }
+    if (last) last.k = 'e';
+  }
+  return { cells, blocks };
+}
+
+/** 픽셀 단위 이동 + 모서리 자동 보정. blocked(tx,ty) → 통과 불가 여부 */
+function moveEntity(e, dir, speed, blocked) {
+  const [dx, dy] = DIRS[dir];
+  const horiz = dx !== 0, s = horiz ? dx : dy;
+  let main = horiz ? e.x : e.y, side = horiz ? e.y : e.x;
+  const B = horiz ? (m, sd) => blocked(m, sd) : (m, sd) => blocked(sd, m);
+  let r = Math.round(side / T), off = side - r * T;
+  const mainAligned = Math.abs(main - Math.round(main / T) * T) < 1e-6;
+  const ahead = s > 0 ? Math.floor(main / T) + 1 : Math.ceil(main / T) - 1;
+  let rem = speed, moved = false;
+  if (Math.abs(off) > 1e-6) {
+    // 모서리 보정: 가까운 줄이 열려 있으면 그쪽으로 정렬(어긋난 정도 무관).
+    // 가까운 줄 앞이 막혀 있으면, 반대쪽 줄 앞이 열려 있고 그 줄과의 거리가 60%(=1-corner) 이내일 때 그쪽으로 미끄러짐.
+    if (mainAligned && B(ahead, r)) {
+      const r2 = r + Math.sign(off);
+      if (B(ahead, r2) || T - Math.abs(off) > (1 - CFG.corner) * T) return false;
+      off = side - r2 * T; r = r2;
+    }
+    const st = Math.min(rem, Math.abs(off));
+    side -= Math.sign(off) * st; rem -= st; moved = true;
+    if (Math.abs(side - r * T) < 1e-6) side = r * T;
+  }
+  if (rem > 0 && side === r * T) {
+    let nm = main + s * rem;
+    if (s > 0) { const c = Math.ceil((nm + T) / T) - 1; if (B(c, r)) nm = Math.min(nm, (c - 1) * T); }
+    else { const c = Math.floor(nm / T); if (B(c, r)) nm = Math.max(nm, (c + 1) * T); }
+    if (Math.abs(nm - main) > 1e-6) moved = true;
+    main = nm;
+  }
+  if (horiz) { e.x = main; e.y = side; } else { e.y = main; e.x = side; }
+  return moved;
+}
+
+function atTarget(e) { return e.x === e.tx * T && e.y === e.ty * T; }
+function stepToward(e, sp) {
+  const gx = e.tx * T, gy = e.ty * T, dx = gx - e.x, dy = gy - e.y;
+  if (dx) e.x += Math.sign(dx) * Math.min(sp, Math.abs(dx));
+  else if (dy) e.y += Math.sign(dy) * Math.min(sp, Math.abs(dy));
+}
+function boxHit(ax, ay, aw, ah, bx, by, bw, bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+function overlapTile(px, py, tx, ty) { return boxHit(px, py, T, T, tx * T, ty * T, T, T); }
+
+/* ----------------------------- LOGIC: Game ----------------------------- */
+class Game {
+  constructor() {
+    this.stages = STAGES;
+    this.lives = CFG.lives; this.score = 0;
+    this.state = 'TITLE'; this.timer = 0; this.frame = 0;
+    this.input = { dir: null, bomb: false, start: false, pause: false };
+    this.dropBlock = CFG.dropBlock; this.dropEnemy = CFG.dropEnemy;
+    this.clearBonus = 0;
+  }
+
+  start() { this.lives = CFG.lives; this.score = 0; this.loadStage(0); }
+
+  /** 스테이지 로드 = 맵/몬스터/능력치 전부 초기 상태 (사망·클리어 공통) */
+  loadStage(i, def) {
+    const d = def || this.stages[i];
+    const s = parseStage(d);
+    this.stageIndex = i; this.def = d;
+    this.grid = s.grid;
+    this.exit = s.exit ? { x: s.exit.x, y: s.exit.y, revealed: false } : null;
+    this.player = { x: s.player.x * T, y: s.player.y * T, dir: 'down', alive: true,
+      fire: CFG.startFire, bombs: CFG.startBombs, anim: 0, moving: false };
+    this.enemies = s.enemies.map(e => ({ type: e.type, tx: e.x, ty: e.y, x: e.x * T, y: e.y * T,
+      dir: 'left', speed: e.type === 'glob' ? CFG.globSpeed : CFG.sparkySpeed, alive: true, anim: 0 }));
+    this.boss = s.boss ? { tx: s.boss.x, ty: s.boss.y, x: s.boss.x * T, y: s.boss.y * T, hp: CFG.bossHp,
+      state: 'PATROL', timer: CFG.bossCooldown[0], dir: 'left', chargeDir: 'left', invuln: 0, alive: true, anim: 0 } : null;
+    this.bombs = []; this.items = []; this.effects = [];
+    this.flames = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+    this.time = CFG.time * 60;
+    this.rng = mulberry32(d.seed || 1);
+    this.explosionId = 0;
+    this.state = 'INTRO'; this.timer = 120;
+  }
+
+  exitOpen() { return this.boss ? !this.boss.alive : this.enemies.every(e => !e.alive); }
+  bossPhase() { return this.boss && this.boss.hp <= 3 ? 2 : 1; }
+  bombAt(x, y) { return this.bombs.find(b => b.x === x && b.y === y) || null; }
+  flameAt(x, y) { const f = this.flames[y] && this.flames[y][x]; return !!(f && f.t > 0); }
+  blockedForPlayer(x, y) {
+    if (this.grid[y][x] !== FLOOR) return true;
+    const b = this.bombAt(x, y);
+    return !!(b && !b.pass);
+  }
+  blockedForEnemy(x, y) { return this.grid[y][x] !== FLOOR || !!this.bombAt(x, y); }
+  blockedForBoss(tx, ty) {
+    for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+      const y = ty + j, x = tx + i;
+      if (y < 0 || y >= ROWS || x < 0 || x >= COLS) return true;
+      if (this.grid[y][x] !== FLOOR || this.bombAt(x, y)) return true;
+    }
+    return false;
+  }
+  playerTile() { return { x: Math.round(this.player.x / T), y: Math.round(this.player.y / T) }; }
+
+  update() {
+    this.frame++;
+    const inp = this.input;
+    switch (this.state) {
+      case 'TITLE':
+        if (inp.start) this.start();
+        break;
+      case 'INTRO':
+        if (--this.timer <= 0) this.state = 'PLAY';
+        break;
+      case 'PLAY':
+        if (inp.pause) { this.state = 'PAUSE'; break; }
+        this.updatePlay();
+        break;
+      case 'PAUSE':
+        if (inp.pause) this.state = 'PLAY';
+        break;
+      case 'DYING':
+        this.updateEffects();
+        if (--this.timer <= 0) {
+          this.lives--;
+          if (this.lives <= 0) { this.state = 'OVER'; this.timer = 60; }
+          else this.loadStage(this.stageIndex);
+        }
+        break;
+      case 'CLEAR':
+        this.updateEffects();
+        if (--this.timer <= 0) {
+          if (this.stageIndex + 1 < this.stages.length) this.loadStage(this.stageIndex + 1);
+          else { this.state = 'WIN'; this.timer = 60; }
+        }
+        break;
+      case 'OVER': case 'WIN':
+        if (this.timer > 0) this.timer--;
+        else if (inp.start) this.state = 'TITLE';
+        break;
+    }
+    inp.start = false; inp.pause = false;
+    if (this.state !== 'PLAY') inp.bomb = false;
+  }
+
+  updatePlay() {
+    const p = this.player;
+    if (--this.time <= 0) { this.time = 0; this.killPlayer(); return; }
+
+    p.moving = false;
+    if (this.input.dir) {
+      p.dir = this.input.dir;
+      p.moving = moveEntity(p, this.input.dir, CFG.playerSpeed, (x, y) => this.blockedForPlayer(x, y));
+      if (p.moving) p.anim++;
+    }
+    if (this.input.bomb) { this.input.bomb = false; this.placeBomb(); }
+    for (const b of this.bombs) if (b.pass && !overlapTile(p.x, p.y, b.x, b.y)) b.pass = false;
+
+    for (const b of this.bombs.slice()) if (!b.done && --b.fuse <= 0) this.explode(b);
+
+    this.updateEnemies();
+    this.updateBoss();
+    this.checkHits();
+    if (this.state !== 'PLAY') return;
+    this.updateEffects();
+    for (const row of this.flames) for (let x = 0; x < COLS; x++) {
+      if (row[x] && --row[x].t <= 0) row[x] = null;
+    }
+  }
+
+  placeBomb() {
+    const p = this.player, { x, y } = this.playerTile();
+    if (this.bombs.length >= p.bombs || this.bombAt(x, y) || this.grid[y][x] !== FLOOR) return false;
+    this.bombs.push({ x, y, fuse: CFG.fuse, range: p.fire, pass: true, done: false });
+    return true;
+  }
+
+  setFlame(c, id) {
+    const old = this.flames[c.y][c.x];
+    let k = c.k;
+    if (old && old.t > 0 && (old.k === 'c' || (old.dx !== 0) !== (c.dx !== 0))) k = 'c';
+    this.flames[c.y][c.x] = { t: CFG.flameLife, k, dx: c.dx, dy: c.dy, id };
+  }
+
+  spawnItem(x, y) {
+    if (this.items.some(it => it.x === x && it.y === y)) return;
+    this.items.push({ x, y, type: this.rng() < 0.5 ? 'fire' : 'bomb', bornFrame: this.frame });
+  }
+
+  explode(b) {
+    if (b.done) return;
+    b.done = true;
+    this.bombs = this.bombs.filter(o => o !== b);
+    const id = ++this.explosionId;
+    const { cells, blocks } = computeFlame(this.grid, b.x, b.y, b.range, (x, y) => !!this.bombAt(x, y));
+    // 화염에 닿은 기존 아이템 소멸 (이번 프레임에 막 생성된 아이템은 보호)
+    this.items = this.items.filter(it => it.bornFrame === this.frame || !cells.some(c => c.x === it.x && c.y === it.y));
+    for (const c of cells) this.setFlame(c, id);
+    for (const bl of blocks) {
+      this.grid[bl.y][bl.x] = FLOOR;
+      this.addScore(CFG.score.block);
+      this.effects.push({ type: 'crumble', x: bl.x, y: bl.y, t: 20 });
+      if (this.exit && this.exit.x === bl.x && this.exit.y === bl.y) this.exit.revealed = true;
+      else if (this.rng() < this.dropBlock) this.spawnItem(bl.x, bl.y);
+    }
+    for (const c of cells) { const o = this.bombAt(c.x, c.y); if (o) this.explode(o); }  // 연쇄
+  }
+
+  updateEnemies() {
+    const pt = this.playerTile();
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      e.anim++;
+      if (atTarget(e)) {
+        const free = DIR_LIST.filter(d => !this.blockedForEnemy(e.tx + DIRS[d][0], e.ty + DIRS[d][1]));
+        if (free.length === 0) continue;
+        let d = e.dir;
+        if (e.type === 'sparky' && this.rng() < 0.3) {
+          free.sort((a, b) => {
+            const da = Math.abs(e.tx + DIRS[a][0] - pt.x) + Math.abs(e.ty + DIRS[a][1] - pt.y);
+            const db = Math.abs(e.tx + DIRS[b][0] - pt.x) + Math.abs(e.ty + DIRS[b][1] - pt.y);
+            return da - db;
+          });
+          d = free[0];
+        } else if (!free.includes(d) || this.rng() < 0.1) {
+          d = free[Math.floor(this.rng() * free.length)];
+        }
+        e.dir = d; e.tx += DIRS[d][0]; e.ty += DIRS[d][1];
+      }
+      stepToward(e, e.speed);
+    }
+  }
+
+  updateBoss() {
+    const b = this.boss;
+    if (!b || !b.alive) return;
+    if (b.invuln > 0) b.invuln--;
+    b.anim++;
+    const ph = this.bossPhase() - 1;
+    switch (b.state) {
+      case 'PATROL':
+        b.timer--;
+        if (atTarget(b)) {
+          if (b.timer <= 0) { b.state = 'AIM'; b.timer = CFG.bossAim; break; }
+          const free = DIR_LIST.filter(d => !this.blockedForBoss(b.tx + DIRS[d][0], b.ty + DIRS[d][1]));
+          if (free.length) {
+            if (!free.includes(b.dir) || this.rng() < 0.2) b.dir = free[Math.floor(this.rng() * free.length)];
+            b.tx += DIRS[b.dir][0]; b.ty += DIRS[b.dir][1];
+          }
+        }
+        stepToward(b, CFG.bossPatrol[ph]);
+        break;
+      case 'AIM':
+        if (--b.timer <= 0) {
+          const dx = this.player.x - b.x - T / 2, dy = this.player.y - b.y - T / 2;
+          const h = dx < 0 ? 'left' : 'right', v = dy < 0 ? 'up' : 'down';
+          const order = Math.abs(dx) >= Math.abs(dy) ? [h, v] : [v, h];
+          b.chargeDir = order.find(d => !this.blockedForBoss(b.tx + DIRS[d][0], b.ty + DIRS[d][1])) || order[0];
+          b.state = 'CHARGE';
+        }
+        break;
+      case 'CHARGE':
+        if (atTarget(b)) {
+          const [dx, dy] = DIRS[b.chargeDir];
+          if (this.blockedForBoss(b.tx + dx, b.ty + dy)) { b.state = 'STUN'; b.timer = CFG.bossStun[ph]; break; }
+          b.tx += dx; b.ty += dy;
+        }
+        stepToward(b, CFG.bossCharge);
+        break;
+      case 'STUN':
+        if (--b.timer <= 0) { b.state = 'PATROL'; b.timer = CFG.bossCooldown[ph]; }
+        break;
+    }
+  }
+
+  checkHits() {
+    const p = this.player;
+    // 몬스터 화염 피격
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const tx = Math.round(e.x / T), ty = Math.round(e.y / T);
+      if (this.flameAt(tx, ty)) {
+        e.alive = false;
+        this.addScore(CFG.score.enemy);
+        this.effects.push({ type: 'poof', x: e.x, y: e.y, t: 30 });
+        if (this.rng() < this.dropEnemy && this.grid[ty][tx] === FLOOR) this.spawnItem(tx, ty);
+      }
+    }
+    this.checkBossHit();
+    // 플레이어 화염 피격 (자기 폭탄 포함)
+    const x0 = Math.floor((p.x + 3) / T), x1 = Math.floor((p.x + 12) / T);
+    const y0 = Math.floor((p.y + 3) / T), y1 = Math.floor((p.y + 12) / T);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      if (this.flameAt(x, y)) { this.killPlayer(); return; }
+    }
+    // 몬스터 / 보스 접촉
+    for (const e of this.enemies) {
+      if (e.alive && boxHit(p.x + 3, p.y + 3, 10, 10, e.x + 3, e.y + 3, 10, 10)) { this.killPlayer(); return; }
+    }
+    const b = this.boss;
+    if (b && b.alive && boxHit(p.x + 3, p.y + 3, 10, 10, b.x + 2, b.y + 2, 28, 28)) { this.killPlayer(); return; }
+    // 아이템 획득
+    const pt = this.playerTile();
+    const it = this.items.find(i => i.x === pt.x && i.y === pt.y);
+    if (it) {
+      this.items = this.items.filter(i => i !== it);
+      if (it.type === 'fire') p.fire = Math.min(CFG.maxFire, p.fire + 1);
+      else p.bombs = Math.min(CFG.maxBombs, p.bombs + 1);
+      this.addScore(CFG.score.item);
+    }
+    // 출구
+    const ex = this.exit;
+    if (ex && ex.revealed && this.exitOpen() && ex.x === pt.x && ex.y === pt.y) this.stageClear();
+  }
+
+  checkBossHit() {
+    const b = this.boss;
+    if (!b || !b.alive || b.invuln > 0) return;
+    const x0 = Math.floor((b.x + 2) / T), x1 = Math.floor((b.x + 29) / T);
+    const y0 = Math.floor((b.y + 2) / T), y1 = Math.floor((b.y + 29) / T);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      if (!this.flameAt(x, y)) continue;
+      b.hp--; b.invuln = CFG.bossInvuln;
+      this.addScore(CFG.score.bossHit);
+      if (b.hp <= 0) {
+        b.alive = false;
+        this.addScore(CFG.score.boss);
+        this.effects.push({ type: 'boom', x: b.x, y: b.y, t: 90 });
+        this.exit = { x: Math.round(b.x / T), y: Math.round(b.y / T), revealed: true };
+      }
+      return;
+    }
+  }
+
+  killPlayer() {
+    if (!this.player.alive) return;
+    this.player.alive = false;
+    this.state = 'DYING'; this.timer = 90;
+  }
+
+  stageClear() {
+    this.clearBonus = Math.ceil(this.time / 60) * CFG.score.timeBonus;
+    this.addScore(this.clearBonus);
+    this.state = 'CLEAR'; this.timer = 150;
+  }
+
+  addScore(n) { this.score = Math.min(999999, this.score + n); }
+
+  updateEffects() {
+    for (const f of this.effects) f.t--;
+    this.effects = this.effects.filter(f => f.t > 0);
+  }
+}
+
+/* ----------------------------- RENDER: font & icons ----------------------------- */
+const FONT_SRC = {
+  A: '0E11111F111111', B: '1E11111E11111E', C: '0E11101010110E', D: '1E11111111111E',
+  E: '1F10101E10101F', F: '1F10101E101010', G: '0E11101711110F', H: '1111111F111111',
+  I: '0E04040404040E', J: '0702020202120C', K: '11121418141211', L: '1010101010101F',
+  M: '111B1515111111', N: '11111915131111', O: '0E11111111110E', P: '1E11111E101010',
+  Q: '0E11111115120D', R: '1E11111E141211', S: '0F10100E01011E', T: '1F040404040404',
+  U: '1111111111110E', V: '11111111110A04', W: '1111111515150A', X: '11110A040A1111',
+  Y: '11110A04040404', Z: '1F01020408101F',
+  0: '0E11131519110E', 1: '040C040404040E', 2: '0E11010204081F', 3: '1F02040201110E',
+  4: '02060A121F0202', 5: '1F101E0101110E', 6: '0608101E11110E', 7: '1F010204080808',
+  8: '0E11110E11110E', 9: '0E11110F01020C',
+  ':': '000C0C000C0C00', '!': '04040404040004', '-': '0000001F000000', '.': '00000000000C0C',
+  '/': '01010204081010', ' ': '00000000000000',
+};
+const FONT = {};
+for (const k in FONT_SRC) {
+  const s = FONT_SRC[k], a = [];
+  for (let i = 0; i < 7; i++) a.push(parseInt(s.substr(i * 2, 2), 16));
+  FONT[k] = a;
+}
+const ICON = {
+  heart: [0x0A, 0x1F, 0x1F, 0x1F, 0x0E, 0x04, 0x00],
+  fire: [0x04, 0x06, 0x0E, 0x1F, 0x1B, 0x1B, 0x0E],
+  bomb: [0x02, 0x04, 0x0E, 0x1F, 0x1F, 0x1F, 0x0E],
+};
+const COL = { white: '#fcfcfc', yellow: '#f8d800', red: '#f83800', cyan: '#3cbcfc', gray: '#7c7c7c', pink: '#f878f8' };
+
+function drawBits(ctx, bits, x, y, color, sc = 1) {
+  ctx.fillStyle = color;
+  for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++) {
+    if (bits[r] & (0x10 >> c)) ctx.fillRect(x + c * sc, y + r * sc, sc, sc);
+  }
+}
+function textW(str, sc = 1) { return str.length * 6 * sc - sc; }
+function drawText(ctx, str, x, y, color = COL.white, sc = 1) {
+  str = String(str).toUpperCase();
+  for (let i = 0; i < str.length; i++) {
+    const g = FONT[str[i]];
+    if (g) drawBits(ctx, g, x + i * 6 * sc, y, color, sc);
+  }
+}
+function drawTextC(ctx, str, y, color, sc = 1) {
+  drawText(ctx, str, Math.floor((VIEW_W - textW(String(str), sc)) / 2), y, color, sc);
+}
+function drawShadowText(ctx, str, y, color, sc = 1) {
+  const x = Math.floor((VIEW_W - textW(String(str), sc)) / 2);
+  drawText(ctx, str, x + sc, y + sc, '#000', sc);
+  drawText(ctx, str, x, y, color, sc);
+}
+
+/* ----------------------------- RENDER: sprites (픽셀맵 직접 작성) ----------------------------- */
+const PAL = {
+  k: '#000000', w: '#fcfcfc', o: '#f87800', O: '#a83800', y: '#f8d800',
+  g: '#bcbcbc', G: '#7c7c7c', N: '#1c2c6c', n: '#3c5cdc', l: '#3cbcfc',
+  e: '#38b838', E: '#106818', m: '#b8f818', r: '#e40058',
+};
+const mirror = half => half.map(r => r + r.split('').reverse().join(''));
+
+// 플레이어 "볼트": 주황 로봇 + 노란 바이저 (정면 상체 13줄 + 다리 3줄)
+const VOLT_DOWN_TOP = mirror([
+  '.......y', '.......k', '.....kkk', '....kooo', '...koooo', '...koyyy', '...koykw',
+  '...koyyy', '...kOooo', '....kkkk', '...kGggg', '..kokggg', '..kk.kGG',
+]);
+const VOLT_UP_TOP = mirror([
+  '.......y', '.......k', '.....kkk', '....kooo', '...koooo', '...koooo', '...koooo',
+  '...koooo', '...kOOoo', '....kkkk', '...kGggg', '..kokggg', '..kk.kGG',
+]);
+const VOLT_LEGS = [mirror(['....kOk.', '....kOk.', '....kkk.']), mirror(['........', '....kOk.', '....kkk.'])];
+const VOLT_SIDE_TOP = [
+  '........y.......', '........k.......', '.....kkkkkk.....', '....kooooook....',
+  '...koooooooook..', '...koooooyyyyk..', '...koooooykwyk..', '...koooooyyyyk..',
+  '...kOoooooooOk..', '....kkkkkkkkk...', '....kGgggggk....', '....kokggkok....', '....kkGGGGkk....',
+];
+const VOLT_SIDE_LEGS = [
+  ['.....kOkkOk.....', '.....kOkkOk.....', '.....kkkkkk.....'],
+  ['....kOk..kOk....', '...kOk....kOk...', '...kk......kk...'],
+];
+const GLOB = mirror([
+  '........', '........', '........', '......kk', '....kkee', '...keeee', '..keemme', '..keewke',
+  '..keewke', '.keeeeee', '.keeeeee', '.keEeeee', '.kEEeEEe', '.kkEkkEk', '........', '........',
+]);
+const SPARKY = mirror([
+  '...y....', '....y.kk', '..y.kkll', '...kllll', '..klwwll', 'y.klwlll', '..kllkkl', 'y.kllkkl',
+  '..klllll', '..klllnn', '...kllll', '..y.kkll', '....y.kk', '...y....', '........', '........',
+]);
+const CRAB = mirror([
+  '..kk....', '.kggk...', 'kgwgk...', 'kgggk.kk', '.kgkkkgg', '..kGkggg', '...kgrrg', '..kgkrrg',
+  '.kgggggg', 'kgGgGgGg', 'kggggggg', '.kGGGGGG', '..kGkGk.', '.kGk.kGk', 'kGk...k.', 'kk......',
+]);
+const BOMB = mirror([
+  '........', '........', '........', '........', '......kk', '....kkNN', '...kNNNN', '..kNwwNN',
+  '..kNwNNN', '.kNNNNNN', '.kNNNNNN', '.kNNNNNN', '..kNNNNN', '..kNNNNN', '...kkNNN', '.....kkk',
+]);
+
+function makeSprite(rows, pal, flip, solid) {
+  const c = document.createElement('canvas');
+  c.width = 16; c.height = rows.length;
+  const x = c.getContext('2d');
+  rows.forEach((r, y) => {
+    for (let i = 0; i < 16; i++) {
+      const ch = r[i] || '.';
+      if (ch === '.') continue;
+      x.fillStyle = solid || pal[ch] || '#f0f';
+      x.fillRect(flip ? 15 - i : i, y, 1, 1);
+    }
+  });
+  return c;
+}
+function buildSprites() {
+  const S = {};
+  const v = (top, legs, flip, solid) => makeSprite(top.concat(legs), PAL, flip, solid);
+  S.player = {
+    down: [v(VOLT_DOWN_TOP, VOLT_LEGS[0]), v(VOLT_DOWN_TOP, VOLT_LEGS[1])],
+    up: [v(VOLT_UP_TOP, VOLT_LEGS[0]), v(VOLT_UP_TOP, VOLT_LEGS[1])],
+    right: [v(VOLT_SIDE_TOP, VOLT_SIDE_LEGS[0]), v(VOLT_SIDE_TOP, VOLT_SIDE_LEGS[1])],
+    left: [v(VOLT_SIDE_TOP, VOLT_SIDE_LEGS[0], true), v(VOLT_SIDE_TOP, VOLT_SIDE_LEGS[1], true)],
+    white: v(VOLT_DOWN_TOP, VOLT_LEGS[0], false, '#fcfcfc'),
+  };
+  const shifted = ['................'].concat(GLOB.slice(0, 15));
+  S.glob = [makeSprite(GLOB, PAL), makeSprite(shifted, PAL)];
+  S.sparky = [makeSprite(SPARKY, PAL), makeSprite(SPARKY, { ...PAL, y: '#fcfcfc', l: '#7cdcfc' })];
+  const p2 = { ...PAL, g: '#f87858', G: '#a81000', w: '#fce0a8' };
+  S.crab = [
+    { normal: makeSprite(CRAB, PAL), aim: makeSprite(CRAB, { ...PAL, r: '#f8d800' }) },
+    { normal: makeSprite(CRAB, p2), aim: makeSprite(CRAB, { ...p2, r: '#f8d800' }) },
+  ];
+  S.bomb = makeSprite(BOMB, PAL);
+  S.bombHot = makeSprite(BOMB, { ...PAL, N: '#a81000' });
+  return S;
+}
+
+/* ----------------------------- RENDER: scene ----------------------------- */
+function drawFloor(ctx, g, x, y) {
+  const px = x * T, py = y * T;
+  ctx.fillStyle = (x + y) % 2 ? '#0c5a24' : '#0a4e1e';
+  ctx.fillRect(px, py, T, T);
+  ctx.fillStyle = '#167a34';
+  ctx.fillRect(px + 3, py + 4, 1, 1); ctx.fillRect(px + 11, py + 10, 1, 1);
+  if (y > 0 && g.grid[y - 1][x] !== FLOOR) { ctx.fillStyle = '#04300f'; ctx.fillRect(px, py, T, 3); }
+}
+function drawPillar(ctx, x, y) {
+  const px = x * T, py = y * T;
+  ctx.fillStyle = '#7c7c7c'; ctx.fillRect(px, py, T, T);
+  ctx.fillStyle = '#bcbcbc'; ctx.fillRect(px, py, T, 2); ctx.fillRect(px, py, 2, T);
+  ctx.fillStyle = '#3c3c3c'; ctx.fillRect(px, py + 14, T, 2); ctx.fillRect(px + 14, py, 2, T);
+  ctx.fillStyle = '#9c9c9c'; ctx.fillRect(px + 4, py + 4, 8, 8);
+  ctx.fillStyle = '#5c5c5c'; ctx.fillRect(px + 5, py + 11, 7, 1); ctx.fillRect(px + 11, py + 5, 1, 7);
+}
+function drawBlock(ctx, x, y) {
+  const px = x * T, py = y * T;
+  ctx.fillStyle = '#c84c0c'; ctx.fillRect(px, py, T, T);
+  ctx.fillStyle = '#5c1c00';
+  for (let r = 0; r < 4; r++) {
+    ctx.fillRect(px, py + r * 4 + 3, T, 1);
+    const off = r % 2 ? 4 : 0;
+    ctx.fillRect(px + off, py + r * 4, 1, 3); ctx.fillRect(px + off + 8, py + r * 4, 1, 3);
+  }
+  ctx.fillStyle = '#f89858';
+  for (let r = 0; r < 4; r++) { const off = r % 2 ? 5 : 1; ctx.fillRect(px + off, py + r * 4, 3, 1); }
+}
+function drawExit(ctx, g) {
+  const ex = g.exit;
+  if (!ex || !ex.revealed) return;
+  const open = g.exitOpen(), ph = Math.floor(g.frame / 6) % 3;
+  const cols = open ? ['#8c3cd8', '#d8a0f8', '#fcfcfc'] : ['#3c1c5c', '#5c3c7c', '#7c5c9c'];
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = cols[open ? (i + ph) % 3 : i];
+    ctx.fillRect(ex.x * T + 1 + i * 2, ex.y * T + 1 + i * 2, 14 - i * 4, 14 - i * 4);
+  }
+  ctx.fillStyle = '#000'; ctx.fillRect(ex.x * T + 7, ex.y * T + 7, 2, 2);
+}
+function drawItem(ctx, g, it) {
+  const px = it.x * T, py = it.y * T;
+  const blink = g.frame % 30 < 4;
+  ctx.fillStyle = '#000'; ctx.fillRect(px + 1, py + 1, 14, 14);
+  ctx.fillStyle = it.type === 'fire' ? (blink ? '#f87858' : '#d82800') : (blink ? '#7c9cfc' : '#2038ec');
+  ctx.fillRect(px + 2, py + 2, 12, 12);
+  ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fillRect(px + 2, py + 2, 12, 1);
+  drawBits(ctx, it.type === 'fire' ? ICON.fire : ICON.bomb, px + 5, py + 4, it.type === 'fire' ? COL.yellow : COL.white);
+}
+function drawBomb(ctx, g, b, S) {
+  const pulse = [0, 1, 2, 1][Math.floor(g.frame / 8) % 4];
+  const hot = b.fuse < 45 && g.frame % 6 < 3;
+  ctx.drawImage(hot ? S.bombHot : S.bomb, b.x * T + pulse / 2, b.y * T + pulse, T - pulse, T - pulse);
+  ctx.fillStyle = '#7c5c3c'; ctx.fillRect(b.x * T + 9, b.y * T + 3 + pulse, 1, 2); ctx.fillRect(b.x * T + 10, b.y * T + 2 + pulse, 1, 1);
+  ctx.fillStyle = g.frame % 4 < 2 ? COL.yellow : COL.red; ctx.fillRect(b.x * T + 11, b.y * T + 1 + pulse, 1, 1);
+}
+function drawFlame(ctx, x, y, f) {
+  const life = f.t / CFG.flameLife;
+  const w = life > 0.8 ? 10 : life > 0.25 ? 14 : 8;
+  const px = x * T, py = y * T;
+  [[w, '#f83800'], [w - 4, '#fca044'], [w - 8, '#fcfcfc']].forEach(([th, col]) => {
+    if (th <= 0) return;
+    const o = (T - th) / 2;
+    ctx.fillStyle = col;
+    const horiz = f.dx !== 0, vert = f.dy !== 0;
+    if (f.k === 'c') { ctx.fillRect(px + o, py, th, T); ctx.fillRect(px, py + o, T, th); ctx.fillRect(px + o - 1, py + o - 1, th + 2, th + 2); }
+    else if (horiz) {
+      if (f.k === 'e') ctx.fillRect(f.dx > 0 ? px : px + 3, py + o, T - 3, th);
+      else ctx.fillRect(px, py + o, T, th);
+    } else if (vert) {
+      if (f.k === 'e') ctx.fillRect(px + o, f.dy > 0 ? py : py + 3, th, T - 3);
+      else ctx.fillRect(px + o, py, th, T);
+    }
+  });
+}
+function drawEffect(ctx, f) {
+  if (f.type === 'crumble') {
+    const d = (20 - f.t) / 2, px = f.x * T + 6, py = f.y * T + 6;
+    ctx.fillStyle = f.t % 4 < 2 ? '#c84c0c' : '#f89858';
+    [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sy]) => ctx.fillRect(px + sx * d, py + sy * d, 4, 4));
+  } else if (f.type === 'poof') {
+    const r = (30 - f.t) / 2 + 2, cx = f.x + 8, cy = f.y + 8;
+    ctx.fillStyle = f.t % 6 < 3 ? COL.white : COL.yellow;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4;
+      ctx.fillRect(Math.round(cx + Math.cos(a) * r) - 1, Math.round(cy + Math.sin(a) * r) - 1, 2, 2);
+    }
+  } else if (f.type === 'boom') {
+    for (let i = 0; i < 5; i++) {
+      const k = (f.t + i * 17) % 30, s = 4 + (30 - k) / 3;
+      const ox = ((i * 37) % 28) - 4, oy = ((i * 53) % 28) - 4;
+      ctx.fillStyle = k % 6 < 3 ? '#f83800' : '#f8d800';
+      ctx.fillRect(f.x + 16 + ox - s / 2, f.y + 16 + oy - s / 2, s, s);
+      ctx.fillStyle = COL.white; ctx.fillRect(f.x + 16 + ox - s / 4, f.y + 16 + oy - s / 4, s / 2, s / 2);
+    }
+  }
+}
+function drawPlayer(ctx, g, S) {
+  const p = g.player;
+  if (!p.alive) {
+    if (g.timer < 30) return;
+    ctx.drawImage(g.timer % 6 < 3 ? S.player.white : S.player.down[0], Math.round(p.x), Math.round(p.y));
+    return;
+  }
+  const fr = p.moving ? Math.floor(p.anim / 8) % 2 : 0;
+  ctx.drawImage(S.player[p.dir][fr], Math.round(p.x), Math.round(p.y));
+}
+function drawBoss(ctx, g, S) {
+  const b = g.boss;
+  if (!b || !b.alive) return;
+  if (b.invuln > 0 && g.frame % 4 < 2) return;
+  const set = S.crab[g.bossPhase() - 1];
+  const aim = b.state === 'AIM' && g.frame % 8 < 4;
+  const shake = b.state === 'AIM' ? (g.frame % 4 < 2 ? 1 : -1) : 0;
+  ctx.drawImage(aim ? set.aim : set.normal, Math.round(b.x) + shake, Math.round(b.y), 32, 32);
+  if (b.state === 'STUN') {
+    ctx.fillStyle = COL.yellow;
+    for (let i = 0; i < 3; i++) {
+      const a = g.frame / 10 + i * 2.094;
+      const sx = Math.round(b.x + 16 + Math.cos(a) * 10), sy = Math.round(b.y - 2 + Math.sin(a) * 3);
+      ctx.fillRect(sx - 1, sy, 3, 1); ctx.fillRect(sx, sy - 1, 1, 3);
+    }
+  }
+}
+function drawHUD(ctx, g) {
+  ctx.fillStyle = '#1c1c3c'; ctx.fillRect(0, 0, VIEW_W, HUD_H);
+  ctx.fillStyle = '#3c3c7c'; ctx.fillRect(0, HUD_H - 2, VIEW_W, 2);
+  drawText(ctx, 'STAGE ' + (g.stageIndex + 1), 4, 3, COL.white);
+  const t = Math.ceil(g.time / 60);
+  drawText(ctx, 'TIME', 142, 3, COL.white);
+  drawText(ctx, String(t).padStart(3, '0'), 172, 3, t <= 30 ? COL.red : COL.yellow);
+  drawText(ctx, 'SC ' + String(g.score).padStart(6, '0'), 4, 13, COL.white);
+  const p = g.player;
+  drawBits(ctx, ICON.heart, 104, 13, COL.red); drawText(ctx, String(Math.max(0, g.lives)), 111, 13);
+  drawBits(ctx, ICON.fire, 130, 13, '#f87800'); drawText(ctx, String(p.fire), 137, 13);
+  drawBits(ctx, ICON.bomb, 156, 13, COL.cyan); drawText(ctx, String(p.bombs), 163, 13);
+  if (g.boss) {
+    drawText(ctx, 'BOSS', 56, 3, COL.pink);
+    for (let i = 0; i < CFG.bossHp; i++) {
+      ctx.fillStyle = i < g.boss.hp ? COL.red : '#3c3c3c';
+      ctx.fillRect(84 + i * 7, 3, 5, 7);
+    }
+  }
+}
+function drawPanel(ctx, y, h) {
+  ctx.fillStyle = 'rgba(0,0,0,0.78)'; ctx.fillRect(0, y, VIEW_W, h);
+  ctx.fillStyle = '#3c3c7c'; ctx.fillRect(0, y, VIEW_W, 1); ctx.fillRect(0, y + h - 1, VIEW_W, 1);
+}
+function drawTitle(ctx, g, S) {
+  for (let y = 0; y < VIEW_H; y += T) for (let x = 0; x < VIEW_W; x += T) {
+    ctx.fillStyle = ((x + y) / T) % 2 ? '#0c5a24' : '#0a4e1e'; ctx.fillRect(x, y, T, T);
+  }
+  for (let x = 0; x < COLS; x++) { drawPillar(ctx, x, 0); drawPillar(ctx, x, 11); }
+  drawPanel(ctx, 30, 140);
+  drawShadowText(ctx, 'BLAST', 40, COL.yellow, 3);
+  drawShadowText(ctx, 'GRID', 66, '#f87800', 3);
+  ctx.drawImage(S.player.down[Math.floor(g.frame / 16) % 2], 64, 96);
+  ctx.drawImage(S.bomb, 88, 96);
+  ctx.drawImage(S.glob[Math.floor(g.frame / 12) % 2], 112, 96);
+  ctx.drawImage(S.sparky[Math.floor(g.frame / 12) % 2], 128, 96);
+  if (g.frame % 60 < 40) drawTextC(ctx, 'PRESS ENTER', 122, COL.white);
+  drawTextC(ctx, 'MOVE ARROWS/WASD', 142, COL.cyan);
+  drawTextC(ctx, 'BOMB SPACE/Z  PAUSE P', 154, COL.cyan);
+}
+function render(ctx, g, S) {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  if (g.state === 'TITLE') { drawTitle(ctx, g, S); return; }
+  drawHUD(ctx, g);
+  ctx.save(); ctx.translate(0, HUD_H);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const t = g.grid[y][x];
+    if (t === PILLAR) drawPillar(ctx, x, y);
+    else if (t === BLOCK) drawBlock(ctx, x, y);
+    else drawFloor(ctx, g, x, y);
+  }
+  drawExit(ctx, g);
+  for (const it of g.items) drawItem(ctx, g, it);
+  for (const b of g.bombs) drawBomb(ctx, g, b, S);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) { const f = g.flames[y][x]; if (f) drawFlame(ctx, x, y, f); }
+  for (const e of g.enemies) if (e.alive) {
+    const fr = Math.floor(e.anim / 12) % 2;
+    ctx.drawImage((e.type === 'glob' ? S.glob : S.sparky)[fr], Math.round(e.x), Math.round(e.y));
+  }
+  drawBoss(ctx, g, S);
+  drawPlayer(ctx, g, S);
+  for (const f of g.effects) drawEffect(ctx, f);
+  ctx.restore();
+
+  const s = g.def;
+  if (g.state === 'INTRO') {
+    drawPanel(ctx, 80, 50);
+    drawShadowText(ctx, s.name, 88, COL.yellow, 2);
+    drawTextC(ctx, s.sub, 112, COL.white);
+  } else if (g.state === 'PAUSE') {
+    drawPanel(ctx, 92, 26); drawShadowText(ctx, 'PAUSE', 98, COL.white, 2);
+  } else if (g.state === 'CLEAR') {
+    drawPanel(ctx, 80, 50);
+    drawShadowText(ctx, 'STAGE CLEAR!', 88, COL.yellow, 2);
+    drawTextC(ctx, 'TIME BONUS ' + g.clearBonus, 112, COL.white);
+  } else if (g.state === 'OVER') {
+    drawPanel(ctx, 76, 58);
+    drawShadowText(ctx, 'GAME OVER', 84, COL.red, 2);
+    drawTextC(ctx, 'SCORE ' + String(g.score).padStart(6, '0'), 106, COL.white);
+    if (g.frame % 60 < 40) drawTextC(ctx, 'PRESS ENTER', 120, COL.cyan);
+  } else if (g.state === 'WIN') {
+    drawPanel(ctx, 66, 78);
+    drawShadowText(ctx, 'ALL CLEAR!', 74, COL.yellow, 2);
+    drawTextC(ctx, 'THE IRON CRAB IS DOWN', 96, COL.white);
+    drawTextC(ctx, 'SCORE ' + String(g.score).padStart(6, '0'), 110, COL.white);
+    if (g.frame % 60 < 40) drawTextC(ctx, 'PRESS ENTER', 128, COL.cyan);
+  }
+}
+
+/* ----------------------------- BOOT ----------------------------- */
+function boot() {
+  const cv = document.getElementById('screen');
+  if (new URLSearchParams(location.search).get('test') === '1') {
+    cv.style.display = 'none';
+    const res = runTests(), pre = document.createElement('pre');
+    pre.id = 'test';
+    pre.textContent = formatTests(res);
+    document.body.appendChild(pre);
+    console.log(pre.textContent);
+    return;
+  }
+  const ctx = cv.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  const isTouch = () => document.body.classList.contains('touch');
+  const resize = () => {
+    const availH = innerHeight - (isTouch() ? 210 : 0);
+    let sc = Math.min(innerWidth / VIEW_W, availH / VIEW_H);
+    sc = sc >= 1 ? Math.min(5, Math.floor(sc)) : Math.max(0.5, sc);   // 작은 폰은 비정수 축소 허용
+    cv.style.width = VIEW_W * sc + 'px'; cv.style.height = VIEW_H * sc + 'px';
+  };
+  if (matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window) document.body.classList.add('touch');
+  resize(); addEventListener('resize', resize);
+
+  const S = buildSprites(), g = new Game(), held = [];
+  const KEYS = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
+  const sync = () => { g.input.dir = held.length ? held[held.length - 1] : null; };
+  addEventListener('keydown', e => {
+    const d = KEYS[e.code];
+    if (d) { const i = held.indexOf(d); if (i >= 0) held.splice(i, 1); held.push(d); sync(); e.preventDefault(); return; }
+    if (e.repeat) return;
+    if (e.code === 'Space' || e.code === 'KeyZ') { g.input.bomb = true; g.input.start = true; e.preventDefault(); }
+    else if (e.code === 'Enter') g.input.start = true;
+    else if (e.code === 'KeyP' || e.code === 'Escape') g.input.pause = true;
+  });
+  addEventListener('keyup', e => {
+    const d = KEYS[e.code];
+    if (d) { const i = held.indexOf(d); if (i >= 0) held.splice(i, 1); sync(); }
+  });
+  addEventListener('blur', () => { held.length = 0; sync(); });
+
+  // 터치 컨트롤: 방향 패드는 손가락을 미끄러뜨려 방향을 바꿀 수 있도록 포인터 위치로 판정
+  const dpad = document.querySelector('.dpad'), dirBtns = [...dpad.querySelectorAll('[data-dir]')];
+  let padPointer = null;
+  const setPadDir = d => {
+    if (padPointer && padPointer.dir) { const j = held.indexOf(padPointer.dir); if (j >= 0) held.splice(j, 1); }
+    dirBtns.forEach(b => b.classList.toggle('on', b.dataset.dir === d));
+    if (padPointer) padPointer.dir = d;
+    if (d) held.push(d);
+    sync();
+  };
+  const dirFromPoint = (x, y) => {
+    const r = dpad.getBoundingClientRect(), dx = x - (r.left + r.width / 2), dy = y - (r.top + r.height / 2);
+    if (Math.hypot(dx, dy) < 12) return padPointer ? padPointer.dir : null;
+    return Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up');
+  };
+  dpad.addEventListener('pointerdown', e => {
+    e.preventDefault(); dpad.setPointerCapture(e.pointerId);
+    padPointer = { id: e.pointerId, dir: null }; setPadDir(dirFromPoint(e.clientX, e.clientY));
+  });
+  dpad.addEventListener('pointermove', e => {
+    if (padPointer && e.pointerId === padPointer.id) { const d = dirFromPoint(e.clientX, e.clientY); if (d !== padPointer.dir) setPadDir(d); }
+  });
+  const padUp = e => { if (padPointer && e.pointerId === padPointer.id) { setPadDir(null); padPointer = null; } };
+  dpad.addEventListener('pointerup', padUp); dpad.addEventListener('pointercancel', padUp);
+
+  const bBomb = document.getElementById('bBomb'), bStart = document.getElementById('bStart');
+  bBomb.addEventListener('pointerdown', e => { e.preventDefault(); bBomb.classList.add('on'); g.input.bomb = true; g.input.start = true; });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => bBomb.addEventListener(t, () => bBomb.classList.remove('on')));
+  bStart.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    if (g.state === 'PLAY' || g.state === 'PAUSE') g.input.pause = true; else g.input.start = true;
+  });
+  cv.addEventListener('pointerdown', () => { if (g.state !== 'PLAY' && g.state !== 'PAUSE') g.input.start = true; });
+  addEventListener('touchstart', () => { if (!isTouch()) { document.body.classList.add('touch'); resize(); } }, { passive: true });
+  document.addEventListener('contextmenu', e => { if (isTouch()) e.preventDefault(); });
+
+  const STEP = 1000 / 60;
+  let last = performance.now(), acc = 0;
+  const loop = now => {
+    acc = Math.min(acc + now - last, 250); last = now;
+    while (acc >= STEP) { g.update(); acc -= STEP; }
+    render(ctx, g, S);
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+
+/* ----------------------------- TESTS (UI 제외, 로직만) ----------------------------- */
+function runTests() {
+  const results = [];
+  const test = (id, name, fn) => {
+    try { fn(); results.push({ id, name, ok: true }); }
+    catch (e) { results.push({ id, name, ok: false, err: e.message }); }
+  };
+  const eq = (a, b, m) => { if (a !== b) throw new Error((m || '') + ' expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a)); };
+  const ok = (c, m) => { if (!c) throw new Error(m || 'assert failed'); };
+  const OPEN = [
+    '#############', '#P..........#', '#.#.#.#.#.#.#', '#...........#', '#.#.#.#.#.#.#', '#...........#',
+    '#.#.#.#.#.#.#', '#...........#', '#.#.#.#.#.#.#', '#...........#', '#############',
+  ];
+  const put = (rows, x, y, c) => rows.map((r, i) => i === y ? r.slice(0, x) + c + r.slice(x + 1) : r);
+  const mk = rows => { const g = new Game(); g.loadStage(0, { seed: 7, map: rows, name: 'T', sub: '' }); g.state = 'PLAY'; return g; };
+  const step = (g, n) => { for (let i = 0; i < n; i++) g.update(); };
+  const bomb = (x, y, range, fuse = 150) => ({ x, y, range, fuse, pass: false, done: false });
+  const countBlocks = g => g.grid.flat().filter(t => t === BLOCK).length;
+
+  test('T0', '스테이지 더미 데이터 구조 (기둥/블록 구분, 크기, 배치)', () => {
+    STAGES.forEach((s, i) => {
+      eq(s.map.length, ROWS, `stage${i + 1} rows`);
+      s.map.forEach((r, y) => eq(r.length, COLS, `stage${i + 1} row${y} len`));
+      const p = parseStage(s);
+      for (let x = 0; x < COLS; x++) { eq(p.grid[0][x], PILLAR); eq(p.grid[ROWS - 1][x], PILLAR); }
+      for (let y = 0; y < ROWS; y++) { eq(p.grid[y][0], PILLAR); eq(p.grid[y][COLS - 1], PILLAR); }
+      ok(p.grid.flat().includes(BLOCK), 'has breakable blocks');
+      ok(p.player, 'has player');
+    });
+    const s1 = parseStage(STAGES[0]);
+    for (let y = 2; y < ROWS - 1; y += 2) for (let x = 2; x < COLS - 1; x += 2) eq(s1.grid[y][x], PILLAR, `pillar ${x},${y}`);
+    eq(s1.enemies.length, 5, 'stage1 enemies'); ok(s1.exit, 'stage1 exit'); ok(!s1.boss);
+    [[1, 1], [2, 1], [1, 2]].forEach(([x, y]) => eq(s1.grid[y][x], FLOOR, 'start area free'));
+    const s2 = parseStage(STAGES[1]);
+    ok(s2.boss, 'stage2 boss'); eq(s2.enemies.length, 0);
+  });
+
+  test('T1', '화염 전개: 빈 공간에서 중심 + 4방향 2칸', () => {
+    const g = mk(OPEN);
+    const { cells, blocks } = computeFlame(g.grid, 5, 5, 2);
+    eq(cells.length, 9); eq(blocks.length, 0);
+    ok(cells.some(c => c.x === 7 && c.y === 5 && c.k === 'e'), 'end cell');
+  });
+
+  test('T2', '화염: 기둥에서 멈춤', () => {
+    const g = mk(OPEN);
+    const { cells } = computeFlame(g.grid, 3, 2, 2);
+    eq(cells.length, 4);
+    ok(cells.every(c => g.grid[c.y][c.x] === FLOOR), 'no pillar in flame');
+  });
+
+  test('T3', '화염: 첫 블록만 파괴하고 멈춤', () => {
+    const g = mk(put(put(OPEN, 7, 5, 'b'), 8, 5, 'b'));
+    g.dropBlock = 0;
+    const b = bomb(5, 5, 3); g.bombs.push(b); g.explode(b);
+    eq(g.grid[5][7], FLOOR, 'first block destroyed');
+    eq(g.grid[5][8], BLOCK, 'second block intact');
+    ok(!g.flameAt(8, 5), 'no flame beyond block');
+    eq(g.score, CFG.score.block);
+  });
+
+  test('T4', '연쇄 폭발', () => {
+    const g = mk(OPEN);
+    g.bombs.push(bomb(5, 5, 2, 1), bomb(7, 5, 2, 100));
+    step(g, 1);
+    eq(g.bombs.length, 0, 'both exploded');
+    ok(g.flameAt(9, 5), 'second bomb flame reaches 9,5');
+  });
+
+  test('T5', '플레이어가 자기 폭탄에 사망', () => {
+    const g = mk(OPEN);
+    g.input.bomb = true; step(g, 1);
+    eq(g.bombs.length, 1);
+    step(g, CFG.fuse);
+    eq(g.state, 'DYING'); ok(!g.player.alive);
+  });
+
+  test('T6', '화염에 닿은 몬스터 사망 + 점수', () => {
+    const g = mk(put(OPEN, 9, 9, 'g'));
+    g.dropEnemy = 0;
+    g.bombs.push(bomb(9, 7, 2, 1));
+    step(g, 1);
+    ok(!g.enemies[0].alive, 'enemy dead');
+    eq(g.score, CFG.score.enemy);
+  });
+
+  test('T7', '폭탄 통과 규칙: 설치 직후 통과, 벗어난 뒤 재진입 불가', () => {
+    const g = mk(OPEN);
+    g.input.bomb = true; step(g, 1);
+    ok(g.bombs[0].pass, 'pass on placement');
+    ok(!g.blockedForPlayer(1, 1), 'owner can stand on it');
+    g.input.dir = 'right'; step(g, 13);
+    ok(!g.bombs[0].pass, 'pass cleared after leaving');
+    g.input.dir = 'left'; step(g, 20);
+    eq(g.player.x, 32, 'blocked by own bomb');
+  });
+
+  test('T8', '동시 폭탄 수 제한 + BOMB UP 후 추가 허용', () => {
+    const g = mk(OPEN);
+    g.input.bomb = true; step(g, 1);
+    g.input.dir = 'right'; step(g, 13); g.input.dir = null;
+    g.input.bomb = true; step(g, 1);
+    eq(g.bombs.length, 1, 'limit 1');
+    g.player.bombs = 2;
+    g.input.bomb = true; step(g, 1);
+    eq(g.bombs.length, 2, 'after upgrade');
+  });
+
+  test('T9', '모서리 자동 보정', () => {
+    let g = mk(OPEN);
+    g.player.x = 16 + 5; g.input.dir = 'down'; step(g, 10);
+    eq(g.player.x, 16, 'snapped from +5'); ok(g.player.y > 16, 'moved down');
+    g = mk(OPEN);
+    g.player.x = 16 - 5; g.input.dir = 'down'; step(g, 10);
+    eq(g.player.x, 16, 'snapped from -5'); ok(g.player.y > 16, 'moved down');
+    g = mk(OPEN);
+    g.player.x = 16 + 7; g.input.dir = 'down'; step(g, 12);
+    eq(g.player.x, 16, 'snapped from +7 (nearest column open)'); ok(g.player.y > 16);
+    g = mk(OPEN);   // 가장 가까운 열(2) 아래는 기둥 → 반대쪽 열(1)로 미끄러짐
+    g.player.x = 16 + 9; g.input.dir = 'down'; step(g, 14);
+    eq(g.player.x, 16, 'slid to other open column'); ok(g.player.y > 16);
+    g = mk(OPEN);   // 기둥 정면(오프셋 0)에서는 움직이지 않음
+    g.player.x = 32; g.input.dir = 'down'; step(g, 10);
+    eq(g.player.y, 16, 'blocked by pillar'); eq(g.player.x, 32);
+  });
+
+  test('T18', '열린 바닥에서 두 줄 사이에 멈춘 뒤 옆으로 이동 (보스 아레나 회귀 테스트)', () => {
+    const g = new Game(); g.loadStage(1); g.state = 'PLAY';
+    g.boss.state = 'STUN'; g.boss.timer = 9999;
+    const p = g.player;
+    p.x = 2 * T; p.y = 5 * T + 8;               // (2,5)~(2,6) 사이, 정확히 반 칸 어긋남
+    g.input.dir = 'right'; step(g, 30);
+    ok(p.x > 2 * T, 'moved right from half offset'); eq(p.y % T, 0, 'aligned to a row');
+    p.x = 10 * T + 8; p.y = 1 * T; g.input.dir = 'down'; step(g, 20);
+    ok(p.y > 1 * T, 'moved down from half offset'); eq(p.x % T, 0, 'aligned to a column');
+  });
+
+  test('T10', '보스 피격: HP-1, 무적 중 무시, HP3에서 2페이즈, 처치 시 출구', () => {
+    const g = new Game(); g.loadStage(1); g.state = 'PLAY';
+    const b = g.boss, hit = () => { g.flames[b.ty][b.tx] = { t: 30, k: 'c', dx: 0, dy: 0 }; g.checkBossHit(); };
+    eq(b.hp, 6); eq(g.bossPhase(), 1);
+    hit(); eq(b.hp, 5); eq(b.invuln, CFG.bossInvuln);
+    hit(); eq(b.hp, 5, 'invulnerable');
+    b.invuln = 0; hit(); b.invuln = 0; hit();
+    eq(b.hp, 3); eq(g.bossPhase(), 2);
+    ok(!g.exitOpen(), 'exit closed while boss alive');
+    for (let i = 0; i < 3; i++) { b.invuln = 0; hit(); }
+    ok(!b.alive, 'boss dead'); ok(g.exit && g.exit.revealed, 'exit revealed'); ok(g.exitOpen());
+  });
+
+  test('T11', '보스 돌진: 막히면 정지 후 경직', () => {
+    const g = new Game(); g.loadStage(1); g.state = 'PLAY';
+    const b = g.boss;
+    g.player.x = 16; g.player.y = 4 * T;
+    b.state = 'AIM'; b.timer = 1;
+    step(g, 1); eq(b.state, 'CHARGE'); eq(b.chargeDir, 'left');
+    step(g, 60);
+    eq(b.state, 'STUN'); eq(b.tx, 2, 'stopped before block at (1,5)');
+    eq(b.timer > 0, true);
+    step(g, CFG.bossStun[0] + 1);
+    eq(b.state, 'PATROL');
+  });
+
+  test('T12', '클리어 조건: 몬스터 남아있으면 출구 비활성', () => {
+    const g = mk(put(put(OPEN, 3, 1, 'E'), 9, 9, 'g'));
+    g.exit.revealed = true; g.grid[1][3] = FLOOR;
+    g.player.x = 48; step(g, 1);
+    eq(g.state, 'PLAY', 'still playing');
+    g.enemies[0].alive = false; step(g, 1);
+    eq(g.state, 'CLEAR');
+    ok(g.clearBonus > 0, 'time bonus');
+  });
+
+  test('T13', '타이머 0 → 사망, 목숨 0 → GAME OVER', () => {
+    const g = mk(OPEN);
+    g.time = 1; step(g, 1);
+    eq(g.state, 'DYING');
+    step(g, 90); eq(g.lives, 2); eq(g.state, 'INTRO');
+    g.state = 'PLAY'; g.lives = 1; g.time = 1; step(g, 1); step(g, 90);
+    eq(g.state, 'OVER');
+  });
+
+  test('T14', '아이템 드롭 확률 (블록 20% / 몬스터 30%), 출구 블록 드롭 없음', () => {
+    const rng = mulberry32(42), N = 20000;
+    let a = 0, c = 0, fire = 0;
+    for (let i = 0; i < N; i++) { if (rng() < CFG.dropBlock) a++; if (rng() < CFG.dropEnemy) c++; if (rng() < 0.5) fire++; }
+    ok(Math.abs(a / N - 0.2) < 0.015, 'block rate ' + a / N);
+    ok(Math.abs(c / N - 0.3) < 0.015, 'enemy rate ' + c / N);
+    ok(Math.abs(fire / N - 0.5) < 0.015, 'type ratio ' + fire / N);
+    eq(CFG.dropBlock, 0.2); eq(CFG.dropEnemy, 0.3);
+    const g = mk(put(put(OPEN, 3, 1, 'E'), 1, 3, 'b'));
+    g.dropBlock = 1;
+    const b = bomb(1, 1, 2); g.bombs.push(b); g.explode(b);
+    ok(g.exit.revealed, 'exit revealed');
+    eq(g.items.length, 1, 'only normal block drops');
+    eq(g.items[0].x, 1); eq(g.items[0].y, 3);
+  });
+
+  test('T15', '아이템 효과 및 최대치', () => {
+    const g = mk(OPEN), p = g.player;
+    g.items.push({ x: 1, y: 1, type: 'fire', bornFrame: -1 }); step(g, 1);
+    eq(p.fire, 3); eq(g.items.length, 0); eq(g.score, CFG.score.item);
+    g.items.push({ x: 1, y: 1, type: 'bomb', bornFrame: -1 }); step(g, 1);
+    eq(p.bombs, 2);
+    p.fire = CFG.maxFire; p.bombs = CFG.maxBombs;
+    g.items.push({ x: 1, y: 1, type: 'fire', bornFrame: -1 }); step(g, 1);
+    g.items.push({ x: 1, y: 1, type: 'bomb', bornFrame: -1 }); step(g, 1);
+    eq(p.fire, 6); eq(p.bombs, 5);
+  });
+
+  test('T16', '화염에 닿은 기존 아이템 소멸, 같은 프레임 생성 아이템 보호', () => {
+    const g = mk(put(put(OPEN, 3, 1, 'b'), 5, 1, 'b'));
+    g.dropBlock = 1;
+    g.items.push({ x: 2, y: 1, type: 'bomb', bornFrame: -1 });
+    const b1 = bomb(1, 1, 2); g.bombs.push(b1); g.explode(b1);
+    ok(!g.items.some(i => i.x === 2), 'old item destroyed');
+    ok(g.items.some(i => i.x === 3 && i.y === 1), 'new item from block');
+    // 같은 프레임에 연쇄 폭발이 새 아이템 칸을 덮어도 보호
+    const b2 = bomb(4, 1, 2); g.bombs.push(b2); g.explode(b2);
+    ok(g.items.some(i => i.x === 3 && i.y === 1), 'same-frame item kept');
+    g.frame++;
+    const b3 = bomb(4, 1, 2); g.bombs.push(b3); g.explode(b3);
+    ok(!g.items.some(i => i.x === 3 && i.y === 1), 'later explosion destroys it');
+  });
+
+  test('T17', '사망/클리어 시 맵·몬스터 복원 및 능력치 초기화', () => {
+    const g = new Game(); g.loadStage(0); g.state = 'PLAY';
+    const blocks0 = countBlocks(g);
+    g.player.fire = 5; g.player.bombs = 4;
+    g.grid[1][4] = FLOOR; g.enemies[0].alive = false;
+    g.killPlayer(); step(g, 90);
+    eq(g.state, 'INTRO'); eq(g.stageIndex, 0);
+    eq(g.player.fire, CFG.startFire); eq(g.player.bombs, CFG.startBombs);
+    eq(countBlocks(g), blocks0); ok(g.enemies.every(e => e.alive)); eq(g.enemies.length, 5);
+    g.state = 'PLAY'; g.player.fire = 5; g.player.bombs = 4;
+    g.stageClear(); step(g, 150);
+    eq(g.stageIndex, 1); eq(g.player.fire, 2); eq(g.player.bombs, 1);
+    step(g, 150); // 마지막 스테이지 클리어 → WIN
+    g.state = 'PLAY'; g.stageClear(); step(g, 150); eq(g.state, 'WIN');
+  });
+
+  return results;
+}
+function formatTests(res) {
+  const pass = res.filter(r => r.ok).length;
+  return res.map(r => `${r.ok ? 'PASS' : 'FAIL'}  ${r.id.padEnd(4)} ${r.name}${r.ok ? '' : '\n        -> ' + r.err}`).join('\n')
+    + `\n\n${pass}/${res.length} passed`;
+}
+
+if (typeof document !== 'undefined') boot();
+</script>
+</body>
+</html>
